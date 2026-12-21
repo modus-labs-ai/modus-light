@@ -5,6 +5,7 @@
 # 🛡️ MODUS LIGHT
 ### The Sovereign Enterprise Agent Runtime (Community Edition)
 
+[![PyPI version](https://img.shields.io/pypi/v/modus-light?style=for-the-badge&logo=pypi&logoColor=white&color=teal)](https://pypi.org/project/modus-light/)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13-blue.svg?style=for-the-badge&logo=python&logoColor=white)](https://python.org)
 [![Wire Overhead](https://img.shields.io/badge/Wire%20Overhead-0%20TOKENS%20(Tuple%20Space)-cyan.svg?style=for-the-badge&logo=sqlite&logoColor=white)](#what-modus-light-does--how-it-works)
 [![Security Policy](https://img.shields.io/badge/Security-Policy-blueviolet.svg?style=for-the-badge&logo=security&logoColor=white)](SECURITY.md)
@@ -285,7 +286,10 @@ with tempfile.TemporaryDirectory() as tmpdir:
 Modus Light has **zero required external runtime dependencies** (pure Python 3.10+ standard library):
 
 ```bash
-# Install directly from GitHub
+# Install from PyPI
+pip install modus-light
+
+# Or install the latest commit directly from GitHub
 pip install git+https://github.com/modus-labs-ai/modus-light.git
 
 # Or clone for local development

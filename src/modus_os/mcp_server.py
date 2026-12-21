@@ -16,7 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from modus_light import AttenuationLevel, ModusLight
+from modus_light import AttenuationLevel, ModusLight, __version__ as _MODUS_VERSION
 from modus_light.exceptions import AuthorizationDeniedError, DualCustodyRequiredError
 
 
@@ -231,7 +231,7 @@ class ModusMCPServer:
                 "result": {
                     "protocolVersion": self.PROTOCOL_VERSION,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "modus-light-mcp", "version": "2.0.0"},
+                    "serverInfo": {"name": "modus-light-mcp", "version": _MODUS_VERSION},
                 },
             }
         if method == "ping":

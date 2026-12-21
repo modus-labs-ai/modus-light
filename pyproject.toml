@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "modus-light"
-version = "2.0.0"
+version = "2.1.0"
 description = "Sovereign Agentic OS Runtime (Community Edition) with durable SQLite WAL state, OpenAI-compatible FinOps/ReBAC gateway, reactive DAGs, and OTP supervision."
 readme = "README.md"
 license = "Apache-2.0"

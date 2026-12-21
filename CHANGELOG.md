@@ -9,6 +9,46 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Nothing yet.
 
+## [2.1.0] — 2026-12-21
+
+Production hardening, security remediation, and Sovereign Agentic OS backend
+completion (zero external runtime dependencies; zero network imports in
+`modus_light`).
+
+### Added
+
+- **JSON-RPC 2.0 MCP Tool Firewall Server** (`modus_os.mcp_server`,
+  `modus-light mcp-serve`) — stdio and bounded HTTP transports wrapping
+  `PolicyGuardian` + `ToolKernel` + capability leases.
+- **SSRF-Hardened Provider Router & Adapters** (`modus_os.providers`) —
+  OpenAI, Gemini (`ModelRouter` aliases `flash_lite`/`flash`/`pro`), and
+  Anthropic Messages adapters with DNS/metadata/loopback SSRF blocking,
+  disabled HTTP 3xx redirects, and bounded backoff retries.
+- **Multi-Turn Agent Loop & Durable Workflow Checkpoints** (`modus_os.agent`,
+  `modus_light.dag`) — bounded ReAct `tool_calls` execution with signed
+  `X-Modus-Identity` propagation and SQLite `durable_checkpoints` replay.
+- **Dual-Custody Approvals, SSE Streaming & Telemetry Endpoints**
+  (`modus_os.gateway`, `modus_light.client`, `modus_light.storage`) —
+  `/v1/approvals` workflow, split-placeholder-safe SSE unshielding,
+  `/metrics`, `/v1/events`, and CORS/`Vary: Origin` handling.
+- **Operational & Security Documentation** (`docs/GATEWAY_API_SPEC.md`,
+  `docs/REBAC_POLICY_AND_AUTH_GUIDE.md`,
+  `docs/MCP_AND_FRAMEWORK_INTEGRATION.md`, `docs/OPERATOR_RUNBOOK.md`,
+  `docs/MIGRATION_FROM_MODUS_ZEN.md`, `docs/SECURITY_HARDENING.md`).
+
+### Fixed
+
+- Cross-process SQLite WAL atomicity for FinOps `finops_reserve_atomic` /
+  `finops_commit_atomic` / `finops_release_atomic` (`Decimal` accounting,
+  reservation TTL reclamation) and persistent `rebac_keyring` syncing.
+- Bubblewrap `--tmpfs /tmp` mount ordering before `--bind <workdir>`, relative
+  path anchoring, `strict_sandbox`, `shlex` de-quoting, and `lease.relation`
+  enforcement in `ToolKernel` / `PolicyGuardian`.
+- DOM XSS removal in `modus_os.dashboard` (`createElement`/`textContent`),
+  strict bearer + HMAC identity verification (`--strict-auth`), two-pass
+  `TitansSurpriseGate` log compression, widened `TokenShield` detectors +
+  prompt-injection heuristic, and unclosed HTTP/SQLite resource handles.
+
 ## [2.0.0] — 2026-12-21
 
 Upgraded Modus Light from an in-memory library into a runnable, single-node

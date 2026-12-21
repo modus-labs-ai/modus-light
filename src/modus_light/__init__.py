@@ -6,7 +6,7 @@ WAL state, Google Zanzibar ReBAC capability leases, algorithmic FinOps Step 5
 kill switches, reactive topological DAGs, and OTP-pattern fault isolation.
 """
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 __author__ = "Modus Labs AI"
 __license__ = "Apache-2.0"
 

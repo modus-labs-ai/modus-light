@@ -1,0 +1,25 @@
+services:
+  modus-os:
+    build: .
+    ports:
+      - "8787:8787"
+    environment:
+      MODUS_DB_PATH: /data/kernel.db
+      MODUS_SPEND_CAP_TOKENS: "50000"
+      # Set MODUS_UPSTREAM_API_KEY in .env when forwarding to a cloud provider
+    volumes:
+      - modus_data:/data
+    command:
+      - serve
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8787"
+      - --db
+      - /data/kernel.db
+      - --upstream
+      - mock
+    restart: unless-stopped
+
+volumes:
+  modus_data:

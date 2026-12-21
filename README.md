@@ -313,6 +313,16 @@ modus-light serve --db ~/.modus/kernel.db --cap 50000 --upstream mock
 # Open http://127.0.0.1:8787/ for the live Control Plane UI
 ```
 
+<div align="center">
+  <img src="assets/control_plane_preview.png" alt="Modus Light OS Live Control Plane UI" width="820" />
+</div>
+
+Or run in Docker:
+
+```bash
+docker compose up --build
+```
+
 Run sandboxed commands, topological DAGs, or cross-process workers directly:
 
 ```bash
@@ -321,7 +331,16 @@ modus-light worker --db ~/.modus/kernel.db --topic default --once
 modus-light status --db ~/.modus/kernel.db
 ```
 
-### 3. Run the Examples Immediately
+### 3. Framework & MCP Integration Recipes
+Copy-paste integrations in [`examples/integrations/`](examples/integrations):
+
+| Recipe | What it demonstrates |
+|:---|:---|
+| [`examples/integrations/openai_sdk_guard.py`](examples/integrations/openai_sdk_guard.py) | Drop-in `OPENAI_BASE_URL` proxy enforcing PII masking and `402` Step 5 spend ceilings |
+| [`examples/integrations/ollama_litellm_proxy.py`](examples/integrations/ollama_litellm_proxy.py) | Local Ollama / LiteLLM gateway with TokenShield round-trip masking |
+| [`examples/integrations/mcp_tool_firewall.py`](examples/integrations/mcp_tool_firewall.py) | MCP-style JSON-RPC `tools/call` firewall using `PolicyGuardian` + single-use leases |
+
+### 4. Run the Examples Immediately
 All examples include self-contained path bootstrapping and run directly from the repository root:
 
 ```bash

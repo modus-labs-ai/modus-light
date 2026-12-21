@@ -11,8 +11,11 @@ include SECURITY.md
 include Makefile
 include setup.cfg
 include pyproject.toml
+include Dockerfile
+include docker-compose.yml
 
 recursive-include src/modus_light py.typed
+recursive-include src/modus_os py.typed
 recursive-include tests *.py
 recursive-include examples *.py
 recursive-include docs *.md

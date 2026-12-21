@@ -11,7 +11,7 @@ help:
 	@echo "  make demo       - Run the interactive 6-step customer test drive"
 	@echo "  make benchmark  - Run the 10-vector capability benchmark suite"
 	@echo "  make audit      - Run the compliance smoke audit"
-	@echo "  make examples   - Run all 5 end-to-end example scripts"
+	@echo "  make examples   - Run all example and integration scripts"
 	@echo "  make verify     - Run lint, tests, benchmark, audit and examples"
 	@echo "  make clean      - Remove build and bytecode cache artifacts"
 
@@ -40,6 +40,9 @@ examples:
 	$(PYTHON) examples/04_actor_supervision.py
 	$(PYTHON) examples/05_customer_test_drive.py
 	$(PYTHON) examples/06_agentic_os_loop.py
+	$(PYTHON) examples/integrations/openai_sdk_guard.py
+	$(PYTHON) examples/integrations/ollama_litellm_proxy.py
+	$(PYTHON) examples/integrations/mcp_tool_firewall.py
 
 verify: lint test benchmark audit examples
 	@echo "All verification gates passed."

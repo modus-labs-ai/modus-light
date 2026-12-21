@@ -10,6 +10,7 @@ import os
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Dict, Any, Tuple, Optional, List, Callable
 from .types import (
@@ -72,6 +73,7 @@ class ModusLight:
         storage_path: Optional[str | Path] = None,
         workdir: Optional[str | Path] = None,
         allowed_paths: Optional[List[str | Path]] = None,
+        strict_sandbox: bool = False,
     ):
         """
         Explicit arguments win. Otherwise `MODUS_TENANT_ID`,
@@ -123,19 +125,27 @@ class ModusLight:
             rebac=self.rebac,
             guardian=self.guardian,
             workdir=self.workdir,
+            strict_sandbox=strict_sandbox,
         )
         self.surprise_gate = TitansSurpriseGate()
         self.dag = ReactiveDAGEngine()
-        # Outstanding reservations, oldest first. A list rather than one slot so a
-        # second authorize_step() cannot orphan the first handle's hold on the cap.
         self._outstanding_reservations: List[SpendReservation] = []
         self._reservation_lock = threading.Lock()
+        self._approvals_mem: Dict[str, Dict[str, Any]] = {}
+        self._approvals_lock = threading.Lock()
+
+    def close(self) -> None:
+        """Closes thread-local database connections held by this runtime."""
+        if self.store is not None:
+            self.store.close()
 
     # ------------------------------------------------------------------
     # TokenShield
     # ------------------------------------------------------------------
 
-    def shield_prompt(self, text: str) -> Tuple[str, Dict[str, str]]:
+    def shield_prompt(
+        self, text: str, *, reserved_tokens: Optional[set[str]] = None
+    ) -> Tuple[str, Dict[str, str]]:
         """
         Runs TokenShield zero-cost entity masking:
         Neutralizes Unicode/Bidi overrides, folds homoglyphs, and masks sensitive entities.
@@ -143,7 +153,7 @@ class ModusLight:
         """
         if not self.token_shield:
             return text, {}
-        return self.token_shield.shield(text)
+        return self.token_shield.shield(text, reserved_tokens=reserved_tokens)
 
     def unshield_text(self, text: str, token_map: Dict[str, str]) -> str:
         """Restores original entities using private in-memory token map."""
@@ -331,20 +341,187 @@ class ModusLight:
         *,
         worker_id: str,
     ) -> bool:
-        """
-        Marks a task tuple completed.
-
-        `worker_id` must be the worker that claimed the lease; the call returns
-        False if the tuple is held by someone else, so one agent cannot close out
-        another's work. It is required and keyword-only, because an optional
-        owner check is not a lease. Returns False rather than raising, so a
-        worker that lost a race can simply claim the next tuple.
-        """
+        """Marks a leased task tuple completed within this runtime's tenant boundary."""
         return self.tuples.complete(
             tuple_id=tuple_id,
             result_payload=result,
             worker_id=worker_id,
+            tenant_id=self.tenant_id,
         )
+
+    def fail_task(
+        self,
+        tuple_id: int,
+        error: Optional[Dict[str, Any]] = None,
+        *,
+        worker_id: str,
+    ) -> bool:
+        """Marks a leased task tuple FAILED while preserving error telemetry."""
+        return self.tuples.fail(
+            tuple_id=tuple_id,
+            error_payload=error,
+            worker_id=worker_id,
+            tenant_id=self.tenant_id,
+        )
+
+    def count_tasks(self, status: Optional[str] = None) -> int:
+        """Returns tenant-scoped tuple count."""
+        return self.tuples.count(status=status, tenant_id=self.tenant_id)
+
+    def list_tasks(
+        self, status: Optional[str] = None, limit: int = 50
+    ) -> List[TaskTuple]:
+        """Lists tenant-scoped tuples."""
+        return self.tuples.list_tuples(
+            status=status, limit=limit, tenant_id=self.tenant_id
+        )
+
+    # ------------------------------------------------------------------
+    # Dual-Custody Approval Queue
+    # ------------------------------------------------------------------
+
+    def request_approval(
+        self,
+        *,
+        subject: str,
+        action: str,
+        sector: str,
+        resource: str,
+        payload: Optional[Dict[str, Any]] = None,
+        reason: str = "Dual-custody human approval required",
+        ttl_seconds: Optional[float] = 3600.0,
+    ) -> Dict[str, Any]:
+        """Stages an out-of-band human approval request for guarded/handoff work."""
+        approval_id = f"apr_{uuid.uuid4().hex[:12]}"
+        clean_payload = dict(payload or {})
+        if self.store is not None:
+            record = self.store.create_approval(
+                approval_id=approval_id,
+                tenant_id=self.tenant_id,
+                subject=subject,
+                action=action,
+                sector=sector,
+                resource=resource,
+                payload=clean_payload,
+                reason=reason,
+                ttl_seconds=ttl_seconds,
+            )
+            self.store.record_event(
+                self.tenant_id,
+                "approval_requested",
+                {"approval_id": approval_id, "subject": subject, "action": action},
+            )
+            return record
+
+        now = time.time()
+        record = {
+            "approval_id": approval_id,
+            "tenant_id": self.tenant_id,
+            "subject": subject,
+            "action": action,
+            "sector": sector,
+            "resource": resource,
+            "payload": clean_payload,
+            "reason": reason,
+            "status": "PENDING",
+            "approved_by": None,
+            "decision_note": None,
+            "created_at": now,
+            "updated_at": now,
+            "expires_at": (now + ttl_seconds) if ttl_seconds is not None else None,
+        }
+        with self._approvals_lock:
+            self._approvals_mem[approval_id] = record
+        return dict(record)
+
+    def get_approval(self, approval_id: str) -> Optional[Dict[str, Any]]:
+        if self.store is not None:
+            return self.store.get_approval(approval_id, tenant_id=self.tenant_id)
+        with self._approvals_lock:
+            rec = self._approvals_mem.get(approval_id)
+            return dict(rec) if rec is not None else None
+
+    def list_approvals(
+        self, status: Optional[str] = None, limit: int = 50
+    ) -> List[Dict[str, Any]]:
+        if self.store is not None:
+            return self.store.list_approvals(
+                tenant_id=self.tenant_id, status=status, limit=limit
+            )
+        with self._approvals_lock:
+            items = list(self._approvals_mem.values())
+            if status is not None:
+                items = [item for item in items if item["status"] == status]
+            items.sort(key=lambda item: item["created_at"], reverse=True)
+            return [dict(item) for item in items[:limit]]
+
+    def approve_request(
+        self, approval_id: str, *, reviewer: str, note: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Approves a pending dual-custody request, enforcing separation of duties."""
+        existing = self.get_approval(approval_id)
+        if existing is None:
+            return None
+        if reviewer.strip().lower() == existing["subject"].strip().lower():
+            raise AuthorizationDeniedError(
+                "Dual-custody separation violated: requester cannot approve own request."
+            )
+        if self.store is not None:
+            updated = self.store.decide_approval(
+                approval_id,
+                status="APPROVED",
+                decided_by=reviewer,
+                note=note,
+                tenant_id=self.tenant_id,
+            )
+            if updated is not None:
+                self.store.record_event(
+                    self.tenant_id,
+                    "approval_granted",
+                    {"approval_id": approval_id, "reviewer": reviewer},
+                )
+            return updated
+        with self._approvals_lock:
+            rec = self._approvals_mem.get(approval_id)
+            if rec is None or rec["status"] != "PENDING":
+                return None
+            rec["status"] = "APPROVED"
+            rec["approved_by"] = reviewer
+            rec["decision_note"] = note
+            rec["updated_at"] = time.time()
+            return dict(rec)
+
+    def deny_request(
+        self, approval_id: str, *, reviewer: str, note: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Denies a pending dual-custody request."""
+        existing = self.get_approval(approval_id)
+        if existing is None:
+            return None
+        if self.store is not None:
+            updated = self.store.decide_approval(
+                approval_id,
+                status="DENIED",
+                decided_by=reviewer,
+                note=note,
+                tenant_id=self.tenant_id,
+            )
+            if updated is not None:
+                self.store.record_event(
+                    self.tenant_id,
+                    "approval_denied",
+                    {"approval_id": approval_id, "reviewer": reviewer},
+                )
+            return updated
+        with self._approvals_lock:
+            rec = self._approvals_mem.get(approval_id)
+            if rec is None or rec["status"] != "PENDING":
+                return None
+            rec["status"] = "DENIED"
+            rec["approved_by"] = reviewer
+            rec["decision_note"] = note
+            rec["updated_at"] = time.time()
+            return dict(rec)
 
     # ------------------------------------------------------------------
     # DAG, ToolKernel & Context Compression
@@ -355,12 +532,14 @@ class ModusLight:
         nodes: List[DAGNode],
         executor_fn: Callable[[DAGNode, Dict[str, Any]], Tuple[bool, Any, Optional[str], int]],
         max_concurrency: int = 4,
+        *,
+        workflow_id: Optional[str] = None,
     ) -> DAGReport:
         """Executes a topological DAG with Linda tuple handoffs and FinOps gating."""
         engine = ReactiveDAGEngine(max_concurrency=max_concurrency)
         for node in nodes:
             engine.add_node(node)
-        return engine.execute(self, executor_fn)
+        return engine.execute(self, executor_fn, workflow_id=workflow_id)
 
     def run_tool_shell(
         self,
@@ -497,9 +676,10 @@ class ModusLight:
             "storage_path": str(self.store.db_path) if self.store is not None else None,
             "finops": self.finops.get_finops_summary(),
             "actors": supervisor_status,
-            "pending_tuples": self.tuples.count("PENDING"),
-            "leased_tuples": self.tuples.count("LEASED"),
-            "completed_tuples": self.tuples.count("COMPLETED"),
+            "pending_tuples": self.count_tasks("PENDING"),
+            "leased_tuples": self.count_tasks("LEASED"),
+            "completed_tuples": self.count_tasks("COMPLETED"),
+            "failed_tuples": self.count_tasks("FAILED"),
             "coordination_bus": "SQLITE_WAL" if self.store is not None else "IN_PROCESS",
             "wire_tokens_consumed": 0,
             "air_gap_compliant": air_gap,

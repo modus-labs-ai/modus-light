@@ -2,6 +2,7 @@
 Modus OS — Live Control Plane HTML Dashboard
 ============================================
 Zero-dependency single-page dashboard served at `/` by ModusGatewayServer.
+Renders all untrusted telemetry via DOM `textContent` (no innerHTML sinks).
 """
 
 DASHBOARD_HTML = """<!DOCTYPE html>
@@ -52,6 +53,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     background: var(--accent); color: #04121d; border: 0; border-radius: 8px;
     padding: 9px 14px; font-weight: 700; cursor: pointer; font-size: 13px;
   }
+  button.secondary { background: #1d2b3a; color: var(--text); }
   button:hover { opacity: 0.92; }
   pre {
     background: #0d131a; border: 1px solid var(--border); border-radius: 8px; padding: 12px;
@@ -67,7 +69,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <header>
     <div>
       <h1>Modus Light OS — Sovereign Kernel Control Plane</h1>
-      <div class="sub">OpenAI-compatible proxy at <code>/v1/chat/completions</code> • Zero external deps</div>
+      <div class="sub">
+        OpenAI-compatible proxy at <code>/v1/chat/completions</code> • Streaming SSE • Dual-Custody Queue
+      </div>
     </div>
     <div>
       <span id="status-badge" class="badge">LOADING</span>
@@ -91,7 +95,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <div class="card">
       <div class="label">Linda Tuple Space</div>
       <div class="val" id="tuple-val">0</div>
-      <div class="sub" id="tuple-sub">Pending / Leased / Completed</div>
+      <div class="sub" id="tuple-sub">Pending / Leased / Completed / Failed</div>
     </div>
     <div class="card">
       <div class="label">OTP Actors</div>
@@ -103,8 +107,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <div class="cols">
     <div class="card">
       <div class="label">Interactive Kernel Gate Test (/v1/chat/completions)</div>
-      <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:8px; margin-top:10px;">
-        <input id="role" value="admin" placeholder="X-Modus-Role" />
+      <div style="display:grid; grid-template-columns:1fr 1fr 1fr 1fr; gap:8px; margin-top:10px;">
+        <input id="api_key" type="password" value="" placeholder="Gateway Bearer Key (optional)" />
+        <input id="role" value="" placeholder="X-Modus-Role (e.g. operator)" />
         <input id="sector" value="inference" placeholder="X-Modus-Sector" />
         <input id="max_tokens" type="number" value="120" placeholder="max_tokens" />
       </div>
@@ -128,9 +133,53 @@ ops@example.com from 192.0.2.44 with key sk-ant-live-0123456789abcdef</textarea>
 </div>
 
 <script>
+function authHeaders() {
+  const h = {};
+  const key = (document.getElementById('api_key').value || '').trim();
+  const role = (document.getElementById('role').value || '').trim();
+  if (key) h['Authorization'] = 'Bearer ' + key;
+  if (role) h['X-Modus-Role'] = role;
+  return h;
+}
+
+function renderEmptyRow(tbody, text) {
+  tbody.replaceChildren();
+  const tr = document.createElement('tr');
+  const td = document.createElement('td');
+  td.colSpan = 4;
+  td.className = 'sub';
+  td.textContent = text;
+  tr.appendChild(td);
+  tbody.appendChild(tr);
+}
+
+function renderTupleRows(tbody, tuples) {
+  tbody.replaceChildren();
+  for (const t of tuples.slice(0, 8)) {
+    const tr = document.createElement('tr');
+    const cId = document.createElement('td');
+    cId.textContent = '#' + String(t.id ?? '');
+    const cTopic = document.createElement('td');
+    cTopic.textContent = String(t.topic ?? '');
+    const cStatus = document.createElement('td');
+    cStatus.textContent = String(t.status ?? '');
+    const cOwner = document.createElement('td');
+    cOwner.textContent = t.lease_owner ? String(t.lease_owner) : '-';
+    tr.appendChild(cId);
+    tr.appendChild(cTopic);
+    tr.appendChild(cStatus);
+    tr.appendChild(cOwner);
+    tbody.appendChild(tr);
+  }
+}
+
 async function refresh() {
   try {
-    const r = await fetch('/api/telemetry');
+    const r = await fetch('/api/telemetry', { headers: authHeaders() });
+    if (!r.ok) {
+      document.getElementById('status-badge').textContent = 'AUTH (' + r.status + ')';
+      return;
+    }
     const d = await r.json();
     const sb = document.getElementById('status-badge');
     sb.textContent = d.status;
@@ -155,7 +204,8 @@ async function refresh() {
 
     document.getElementById('tuple-val').textContent = d.pending_tuples;
     document.getElementById('tuple-sub').textContent =
-      `Pending: ${d.pending_tuples} • Leased: ${d.leased_tuples} • Completed: ${d.completed_tuples}`;
+      `Pending: ${d.pending_tuples} • Leased: ${d.leased_tuples} • ` +
+      `Completed: ${d.completed_tuples} • Failed: ${d.failed_tuples || 0}`;
 
     document.getElementById('actor-val').textContent = d.actors.actors_total;
     document.getElementById('actor-sub').textContent =
@@ -163,11 +213,9 @@ async function refresh() {
 
     const tb = document.getElementById('tuples-body');
     if (!d.recent_tuples || d.recent_tuples.length === 0) {
-      tb.innerHTML = '<tr><td colspan="4" class="sub">No tuples recorded yet</td></tr>';
+      renderEmptyRow(tb, 'No tuples recorded yet');
     } else {
-      tb.innerHTML = d.recent_tuples.slice(0, 8).map(t =>
-        `<tr><td>#${t.id}</td><td>${t.topic}</td><td>${t.status}</td><td>${t.lease_owner || '-'}</td></tr>`
-      ).join('');
+      renderTupleRows(tb, d.recent_tuples);
     }
   } catch (e) {
     document.getElementById('status-badge').textContent = 'OFFLINE';
@@ -179,13 +227,14 @@ async function sendTest() {
   const box = document.getElementById('resp-box');
   statusEl.textContent = 'Sending...';
   try {
+    const headers = {
+      'Content-Type': 'application/json',
+      'X-Modus-Sector': document.getElementById('sector').value || 'inference',
+      ...authHeaders(),
+    };
     const res = await fetch('/v1/chat/completions', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Modus-Role': document.getElementById('role').value || 'admin',
-        'X-Modus-Sector': document.getElementById('sector').value || 'inference'
-      },
+      headers,
       body: JSON.stringify({
         model: 'modus-auto',
         max_tokens: Number(document.getElementById('max_tokens').value || 120),

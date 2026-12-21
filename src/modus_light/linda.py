@@ -74,7 +74,18 @@ class TupleSpace:
             (now, self._lease_timeout),
         )
         if cur.rowcount > 0:
-            self.leases_reclaimed += int(cur.rowcount)
+            reclaimed = int(cur.rowcount)
+            self.leases_reclaimed += reclaimed
+            if self._store is not None:
+                row = conn.execute(
+                    "SELECT value FROM kernel_meta WHERE key = 'leases_reclaimed'"
+                ).fetchone()
+                prev = int(bytes(row["value"]).decode("utf-8")) if row is not None else 0
+                conn.execute(
+                    "INSERT INTO kernel_meta (key, value) VALUES ('leases_reclaimed', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (str(prev + reclaimed).encode("utf-8"),),
+                )
 
     def out(
         self,
@@ -90,7 +101,7 @@ class TupleSpace:
 
         if self._store is not None:
             payload_json = json.dumps(payload)
-            with self._store.connect() as conn:
+            with self._store.connect(immediate=True) as conn:
                 cur = conn.execute(
                     "INSERT INTO tuple_space "
                     "(tenant_id, topic, payload_json, priority, status, lease_owner, "
@@ -132,7 +143,7 @@ class TupleSpace:
     ) -> Optional[TaskTuple]:
         """Linda 'rd': Non-destructively inspects a matching tuple without removing it."""
         if self._store is not None:
-            with self._store.connect() as conn:
+            with self._store.connect(immediate=True) as conn:
                 self._prune_sqlite(conn)
                 row = conn.execute(
                     "SELECT * FROM tuple_space "
@@ -157,19 +168,30 @@ class TupleSpace:
                 return t
             return None
 
-    def get(self, tuple_id: int) -> Optional[TaskTuple]:
-        """Fetches a tuple by ID regardless of status."""
+    def get(
+        self, tuple_id: int, tenant_id: Optional[str] = None
+    ) -> Optional[TaskTuple]:
+        """Fetches a tuple by ID regardless of status, optionally scoped to tenant_id."""
         if self._store is not None:
-            with self._store.connect() as conn:
+            with self._store.connect(immediate=True) as conn:
                 self._prune_sqlite(conn)
-                row = conn.execute(
-                    "SELECT * FROM tuple_space WHERE id = ?", (tuple_id,)
-                ).fetchone()
+                if tenant_id is not None:
+                    row = conn.execute(
+                        "SELECT * FROM tuple_space WHERE id = ? AND tenant_id = ?",
+                        (tuple_id, tenant_id),
+                    ).fetchone()
+                else:
+                    row = conn.execute(
+                        "SELECT * FROM tuple_space WHERE id = ?", (tuple_id,)
+                    ).fetchone()
                 return self._row_to_tuple(row) if row is not None else None
 
         with self._lock:
             self._prune_expired()
-            return self._tuples.get(tuple_id)
+            t = self._tuples.get(tuple_id)
+            if t is not None and tenant_id is not None and t.tenant_id != tenant_id:
+                return None
+            return t
 
     def in_lease(
         self,
@@ -180,8 +202,7 @@ class TupleSpace:
         """Linda 'in': Atomically claims an exclusive lease on a matching PENDING tuple."""
         if self._store is not None:
             now = time.time()
-            with self._store.connect() as conn:
-                conn.execute("BEGIN IMMEDIATE")
+            with self._store.connect(immediate=True) as conn:
                 self._prune_sqlite(conn)
                 row = conn.execute(
                     "SELECT * FROM tuple_space "
@@ -231,38 +252,84 @@ class TupleSpace:
         result_payload: Optional[Dict[str, Any]] = None,
         *,
         worker_id: str,
+        tenant_id: Optional[str] = None,
     ) -> bool:
         """Marks a leased tuple as completed and stores the result."""
+        return self._finish_tuple(
+            tuple_id=tuple_id,
+            terminal_status="COMPLETED",
+            payload_key="_result",
+            outcome_payload=result_payload,
+            worker_id=worker_id,
+            tenant_id=tenant_id,
+        )
+
+    def fail(
+        self,
+        tuple_id: int,
+        error_payload: Optional[Dict[str, Any]] = None,
+        *,
+        worker_id: str,
+        tenant_id: Optional[str] = None,
+    ) -> bool:
+        """Marks a leased tuple as FAILED and preserves failure metadata."""
+        return self._finish_tuple(
+            tuple_id=tuple_id,
+            terminal_status="FAILED",
+            payload_key="_error",
+            outcome_payload=error_payload,
+            worker_id=worker_id,
+            tenant_id=tenant_id,
+        )
+
+    def _finish_tuple(
+        self,
+        *,
+        tuple_id: int,
+        terminal_status: str,
+        payload_key: str,
+        outcome_payload: Optional[Dict[str, Any]],
+        worker_id: str,
+        tenant_id: Optional[str],
+    ) -> bool:
         if self._store is not None:
-            with self._store.connect() as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                row = conn.execute(
-                    "SELECT * FROM tuple_space WHERE id = ?", (tuple_id,)
-                ).fetchone()
+            with self._store.connect(immediate=True) as conn:
+                if tenant_id is not None:
+                    row = conn.execute(
+                        "SELECT * FROM tuple_space WHERE id = ? AND tenant_id = ?",
+                        (tuple_id, tenant_id),
+                    ).fetchone()
+                else:
+                    row = conn.execute(
+                        "SELECT * FROM tuple_space WHERE id = ?", (tuple_id,)
+                    ).fetchone()
                 if row is None or row["status"] != "LEASED" or row["lease_owner"] != worker_id:
                     return False
                 payload = json.loads(row["payload_json"])
-                if result_payload:
-                    payload["_result"] = result_payload
+                if outcome_payload:
+                    payload[payload_key] = outcome_payload
                 seq_row = conn.execute(
                     "SELECT COALESCE(MAX(completed_seq), 0) + 1 AS next_seq "
-                    "FROM tuple_space WHERE status = 'COMPLETED'"
+                    "FROM tuple_space WHERE status IN ('COMPLETED', 'FAILED')"
                 ).fetchone()
                 next_seq = int(seq_row["next_seq"]) if seq_row else 1
                 cur = conn.execute(
-                    "UPDATE tuple_space SET status = 'COMPLETED', leased_at = NULL, "
+                    "UPDATE tuple_space SET status = ?, leased_at = NULL, "
                     "payload_json = ?, completed_seq = ? "
                     "WHERE id = ? AND status = 'LEASED' AND lease_owner = ?",
-                    (json.dumps(payload), next_seq, tuple_id, worker_id),
+                    (terminal_status, json.dumps(payload), next_seq, tuple_id, worker_id),
                 )
                 if cur.rowcount != 1:
                     return False
                 if self._completed_retention == 0:
-                    conn.execute("DELETE FROM tuple_space WHERE status = 'COMPLETED'")
+                    conn.execute(
+                        "DELETE FROM tuple_space WHERE status IN ('COMPLETED', 'FAILED')"
+                    )
                 else:
                     conn.execute(
-                        "DELETE FROM tuple_space WHERE status = 'COMPLETED' AND id NOT IN ("
-                        "SELECT id FROM tuple_space WHERE status = 'COMPLETED' "
+                        "DELETE FROM tuple_space WHERE status IN ('COMPLETED', 'FAILED') "
+                        "AND id NOT IN ("
+                        "SELECT id FROM tuple_space WHERE status IN ('COMPLETED', 'FAILED') "
                         "ORDER BY completed_seq DESC, id DESC LIMIT ?)",
                         (self._completed_retention,),
                     )
@@ -272,15 +339,17 @@ class TupleSpace:
             t = self._tuples.get(tuple_id)
             if t is None:
                 return False
+            if tenant_id is not None and t.tenant_id != tenant_id:
+                return False
             if t.status != "LEASED":
                 return False
             if t.lease_owner != worker_id:
                 return False
 
-            t.status = "COMPLETED"
+            t.status = terminal_status
             t.leased_at = None
-            if result_payload:
-                t.payload["_result"] = result_payload
+            if outcome_payload:
+                t.payload[payload_key] = outcome_payload
 
             self._completed_order.append(tuple_id)
             self._evict_surplus_completed()
@@ -291,47 +360,65 @@ class TupleSpace:
             stale_id = self._completed_order.popleft()
             self._tuples.pop(stale_id, None)
 
-    def count(self, status: Optional[str] = None) -> int:
-        """Returns the number of active tuples matching status."""
+    def count(self, status: Optional[str] = None, tenant_id: Optional[str] = None) -> int:
+        """Returns the number of active tuples matching status and optional tenant."""
         if self._store is not None:
-            with self._store.connect() as conn:
+            with self._store.connect(immediate=True) as conn:
                 self._prune_sqlite(conn)
-                if status is None:
-                    row = conn.execute("SELECT COUNT(*) AS cnt FROM tuple_space").fetchone()
-                else:
-                    row = conn.execute(
-                        "SELECT COUNT(*) AS cnt FROM tuple_space WHERE status = ?",
-                        (status,),
-                    ).fetchone()
+                clauses = []
+                params: List[Any] = []
+                if status is not None:
+                    clauses.append("status = ?")
+                    params.append(status)
+                if tenant_id is not None:
+                    clauses.append("tenant_id = ?")
+                    params.append(tenant_id)
+                where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+                row = conn.execute(
+                    f"SELECT COUNT(*) AS cnt FROM tuple_space {where}", tuple(params)
+                ).fetchone()
                 return int(row["cnt"]) if row else 0
 
         with self._lock:
             self._prune_expired()
+            items = self._tuples.values()
+            if tenant_id is not None:
+                items = [t for t in items if t.tenant_id == tenant_id]
             if status is None:
-                return len(self._tuples)
-            return sum(1 for t in self._tuples.values() if t.status == status)
+                return len(list(items))
+            return sum(1 for t in items if t.status == status)
 
     def list_tuples(
-        self, status: Optional[str] = None, limit: int = 50
+        self,
+        status: Optional[str] = None,
+        limit: int = 50,
+        tenant_id: Optional[str] = None,
     ) -> List[TaskTuple]:
         """Lists recent tuples for inspection and telemetry."""
         if self._store is not None:
-            with self._store.connect() as conn:
+            with self._store.connect(immediate=True) as conn:
                 self._prune_sqlite(conn)
-                if status is None:
-                    rows = conn.execute(
-                        "SELECT * FROM tuple_space ORDER BY id DESC LIMIT ?", (limit,)
-                    ).fetchall()
-                else:
-                    rows = conn.execute(
-                        "SELECT * FROM tuple_space WHERE status = ? ORDER BY id DESC LIMIT ?",
-                        (status, limit),
-                    ).fetchall()
+                clauses = []
+                params: List[Any] = []
+                if status is not None:
+                    clauses.append("status = ?")
+                    params.append(status)
+                if tenant_id is not None:
+                    clauses.append("tenant_id = ?")
+                    params.append(tenant_id)
+                where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+                params.append(limit)
+                rows = conn.execute(
+                    f"SELECT * FROM tuple_space {where} ORDER BY id DESC LIMIT ?",
+                    tuple(params),
+                ).fetchall()
                 return [self._row_to_tuple(r) for r in rows]
 
         with self._lock:
             self._prune_expired()
             items = list(self._tuples.values())
+            if tenant_id is not None:
+                items = [t for t in items if t.tenant_id == tenant_id]
             if status is not None:
                 items = [t for t in items if t.status == status]
             items.sort(key=lambda t: t.id, reverse=True)

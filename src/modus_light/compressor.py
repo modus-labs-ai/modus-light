@@ -1,19 +1,19 @@
 """
 Modus Light — Zero-Cost Context Compressor
 ==========================================
-Titans-inspired surprise filtering for routine logs and AST skeletonization
-for Python source code — reducing context before any model call occurs.
+Titans-inspired surprise filtering for routine logs (preserving trailing errors)
+and AST skeletonization for Python source code before any model call occurs.
 """
 
 from __future__ import annotations
 
 import ast
 import re
-from typing import List
+from typing import List, Tuple
 
 
 class TitansSurpriseGate:
-    """Scores log lines by novelty to strip routine noise while keeping errors."""
+    """Scores log lines by novelty to strip routine noise while preserving errors."""
 
     ROUTINE_RE = re.compile(
         r"^(?:ok|done|clean|up to date|no changes|already exists|success|\d+\s+passed.*)$",
@@ -36,28 +36,45 @@ class TitansSurpriseGate:
         novel_hits = len(self.NOVEL_RE.findall(cleaned))
         words = cleaned.split()
         unique_ratio = len(set(words)) / max(len(words), 1)
-        score = min(1.0, (novel_hits * 0.35) + (unique_ratio * 0.4))
-        return score
+        return min(1.0, (novel_hits * 0.35) + (unique_ratio * 0.4))
 
     def compress_logs(self, text: str, max_lines: int = 80) -> str:
-        """Deduplicates lines and drops low-surprise boilerplate unless errors are absent."""
-        seen = set()
-        kept: List[str] = []
+        """
+        Two-pass priority retention: guarantees novel/error/traceback lines
+        (including trailing failures at the end of long logs) survive up to
+        `max_lines`, filling leftover budget with non-routine context in order.
+        """
+        if max_lines <= 0 or not text:
+            return ""
         raw_words = len(text.split())
+        seen = set()
+        novel: List[Tuple[int, str]] = []
+        context: List[Tuple[int, str]] = []
 
-        for line in text.splitlines():
+        for idx, line in enumerate(text.splitlines()):
             key = line.strip()
             if not key or key in seen:
                 continue
             seen.add(key)
-            if self.score_line(key) >= self.low_threshold or self.NOVEL_RE.search(key):
-                kept.append(line)
-            if len(kept) >= max_lines:
-                break
+            if self.NOVEL_RE.search(key):
+                novel.append((idx, line))
+            elif self.score_line(key) >= self.low_threshold:
+                context.append((idx, line))
 
-        if not kept and text.strip():
+        chosen: List[Tuple[int, str]] = []
+        if len(novel) > max_lines:
+            # Keep leading root triggers and trailing final exceptions/tracebacks.
+            head_count = max_lines // 2
+            tail_count = max_lines - head_count
+            chosen = novel[:head_count] + novel[-tail_count:]
+        else:
+            remaining = max_lines - len(novel)
+            chosen = novel + context[:remaining]
+            chosen.sort(key=lambda pair: pair[0])
+
+        if not chosen and text.strip():
             return f"[compressed: routine output, {raw_words} words -> ok]"
-        return "\n".join(kept)
+        return "\n".join(line for _idx, line in chosen)
 
 
 class ASTSkeletonizer:

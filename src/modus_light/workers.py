@@ -33,6 +33,7 @@ class WorkerNode:
         self.topic = topic
         self.handler = handler
         self.actor_name = f"worker_{worker_id}"
+        self.last_stop_reason: Optional[str] = None
         self.runtime.supervisor.register_actor(
             ActorSpec(
                 name=self.actor_name,
@@ -43,11 +44,19 @@ class WorkerNode:
             self._execute_tuple,
         )
 
+    def _is_tripped(self) -> bool:
+        status_map = self.runtime.supervisor.get_status().get("status_map", {})
+        return status_map.get(self.actor_name) == "TRIPPED"
+
     def _execute_tuple(self, tuple_item: TaskTuple) -> Dict[str, Any]:
         return self.handler(tuple_item)
 
     def run_once(self) -> Optional[Dict[str, Any]]:
         """Claims and processes at most one matching tuple."""
+        if self._is_tripped():
+            self.last_stop_reason = "CIRCUIT_BREAKER_TRIPPED"
+            return None
+
         claimed = self.runtime.claim_task(worker_id=self.worker_id, topic=self.topic)
         if claimed is None:
             return None
@@ -57,9 +66,16 @@ class WorkerNode:
             self.runtime.complete_task(claimed.id, result, worker_id=self.worker_id)
             return {"tuple_id": claimed.id, "status": "COMPLETED", "result": result}
         except Exception as exc:
-            self.runtime.complete_task(
-                claimed.id, {"error": str(exc)}, worker_id=self.worker_id
-            )
+            if hasattr(self.runtime, "fail_task"):
+                self.runtime.fail_task(
+                    claimed.id, {"error": str(exc)}, worker_id=self.worker_id
+                )
+            else:
+                self.runtime.complete_task(
+                    claimed.id, {"error": str(exc)}, worker_id=self.worker_id
+                )
+            if self._is_tripped():
+                self.last_stop_reason = "CIRCUIT_BREAKER_TRIPPED"
             return {"tuple_id": claimed.id, "status": "FAILED", "error": str(exc)}
 
     def run_loop(
@@ -68,16 +84,23 @@ class WorkerNode:
         poll_interval: float = 0.25,
         idle_exit_after: Optional[float] = None,
     ) -> int:
-        """Runs a polling worker loop until max_tasks or idle_exit_after is reached."""
+        """Runs a polling worker loop until max_tasks, idle_exit_after, or breaker trip."""
         processed = 0
         last_work = time.monotonic()
 
         while True:
+            if self._is_tripped():
+                self.last_stop_reason = "CIRCUIT_BREAKER_TRIPPED"
+                return processed
             outcome = self.run_once()
+            if self._is_tripped() and outcome is None:
+                return processed
             if outcome is not None:
                 processed += 1
                 last_work = time.monotonic()
                 if max_tasks is not None and processed >= max_tasks:
+                    return processed
+                if self._is_tripped():
                     return processed
                 continue
 

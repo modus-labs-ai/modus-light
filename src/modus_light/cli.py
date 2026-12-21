@@ -13,7 +13,12 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from . import __version__
 from .client import ModusLight
 from .types import ActorSpec, AttenuationLevel, DAGNode, LifecyclePolicy
-from .exceptions import AuthorizationDeniedError, SpendCapExceededError
+from .exceptions import (
+    AuthorizationDeniedError,
+    ConfigurationError,
+    ModusError,
+    SpendCapExceededError,
+)
 from .workers import WorkerNode
 
 # ANSI terminal colors. Blanked by `_configure_output()` when the destination is
@@ -211,7 +216,7 @@ def run_demo():
     # reported RUNNING with a tripped actor would be the thing worth worrying
     # about. Say so, so the demo does not end on an unexplained red word.
     status_note = ""
-    if health["status"] != "RUNNING":
+    if health["status"] != "HEALTHY":
         status_note = f"  {DIM}(expected — 'ledger_agent' was crash-looped in Step 5){RESET}"
     print(f"  Status:             {GREEN}{health['status']}{RESET}{status_note}")
     print(f"  Edition:            {health['runtime_edition']}")
@@ -635,12 +640,29 @@ def run_os_command(args: argparse.Namespace) -> int:
 
 def run_worker_cmd(args: argparse.Namespace) -> int:
     rt = _runtime_from_args(args)
+    default_worker_role = getattr(args, "role", "worker") or "worker"
 
     def _handle(task) -> Dict[str, Any]:
         cmd = task.payload.get("command") if isinstance(task.payload, dict) else None
         if isinstance(cmd, str) and cmd.strip():
-            role = str(task.payload.get("role") or "admin")
-            res = rt.run_tool_shell(cmd, role=role, sector="shell")
+            # Prevent privilege escalation via arbitrary tuple payloads: never default
+            # to 'admin', and honor the authenticated submitter principal if recorded.
+            submitted_by = task.payload.get("submitted_by")
+            requested_role = task.payload.get("role")
+            if isinstance(submitted_by, str) and submitted_by.strip():
+                effective_role = submitted_by.strip()
+            elif isinstance(requested_role, str) and requested_role.strip():
+                if requested_role.strip().lower() in ("admin", "system", "c_suite") and not getattr(
+                    args, "allow_privileged_payload_role", False
+                ):
+                    raise AuthorizationDeniedError(
+                        "Tuple payload cannot escalate to privileged role without authenticated "
+                        "submitted_by or --allow-privileged-payload-role."
+                    )
+                effective_role = requested_role.strip()
+            else:
+                effective_role = default_worker_role
+            res = rt.run_tool_shell(cmd, role=effective_role, sector="shell")
             return {"exit_code": res.exit_code, "output": res.output, "sandbox": res.sandbox_mode}
         return {"ack": True, "topic": task.topic, "tuple_id": task.id}
 
@@ -648,7 +670,7 @@ def run_worker_cmd(args: argparse.Namespace) -> int:
     if args.once:
         out = worker.run_once()
         print(json.dumps(out or {"status": "IDLE"}))
-        return 0
+        return 0 if (out is None or out.get("status") != "FAILED") else 1
     count = worker.run_loop(max_tasks=args.max_tasks, idle_exit_after=args.idle_exit)
     print(f"Worker '{args.worker_id}' processed {count} tuple(s).")
     return 0
@@ -658,6 +680,11 @@ def run_serve_cmd(args: argparse.Namespace) -> int:
     from modus_os.gateway import serve_gateway
 
     rt = _runtime_from_args(args)
+    cors_origins = [
+        o.strip()
+        for o in (args.cors_origin or "").split(",")
+        if o.strip()
+    ] or None
     serve_gateway(
         host=args.host,
         port=args.port,
@@ -665,6 +692,8 @@ def run_serve_cmd(args: argparse.Namespace) -> int:
         upstream_url=args.upstream,
         default_role=args.default_role,
         strict_auth=args.strict_auth,
+        gateway_api_key=args.api_key,
+        cors_origins=cors_origins,
     )
     return 0
 
@@ -680,6 +709,8 @@ def run_agent_cmd(args: argparse.Namespace) -> int:
         model=args.model,
         max_tokens=args.max_tokens,
         role=args.role,
+        max_turns=args.max_turns,
+        workflow_id=args.workflow_id,
     )
     if getattr(args, "json", False):
         print(json.dumps(outcome, indent=2))
@@ -694,6 +725,53 @@ def run_agent_cmd(args: argparse.Namespace) -> int:
         if commit_res.get("plan"):
             print(f"\n  Output:\n  {commit_res['plan']}\n")
     return 0 if outcome["status"] == "COMPLETED" else 1
+
+
+def run_mcp_serve_cmd(args: argparse.Namespace) -> int:
+    from modus_os.mcp_server import serve_mcp_http, serve_mcp_stdio
+
+    rt = _runtime_from_args(args)
+    if args.http_port is not None:
+        serve_mcp_http(
+            runtime=rt,
+            host=args.host,
+            port=args.http_port,
+            role=args.role,
+            api_key=args.api_key,
+        )
+        return 0
+    return serve_mcp_stdio(runtime=rt, role=args.role)
+
+
+def run_approvals_cmd(args: argparse.Namespace) -> int:
+    rt = _runtime_from_args(args)
+    action = args.approval_action
+    if action == "list":
+        items = rt.list_approvals(status=args.status)
+        if args.json:
+            print(json.dumps(items, indent=2))
+        else:
+            for item in items:
+                print(
+                    f"{item['approval_id']}  {item['status']:<10} "
+                    f"subject={item['subject']} action={item['action']} reason={item['reason']}"
+                )
+        return 0
+    if action == "approve":
+        updated = rt.approve_request(args.approval_id, reviewer=args.by, note=args.note)
+        if updated is None:
+            print(f"Approval '{args.approval_id}' not found or not pending.", file=sys.stderr)
+            return 1
+        print(json.dumps(updated, indent=2))
+        return 0
+    if action == "deny":
+        updated = rt.deny_request(args.approval_id, reviewer=args.by, note=args.note)
+        if updated is None:
+            print(f"Approval '{args.approval_id}' not found or not pending.", file=sys.stderr)
+            return 1
+        print(json.dumps(updated, indent=2))
+        return 0
+    return 1
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -747,6 +825,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     worker_p.add_argument("--once", action="store_true", help="Process at most one tuple and exit")
     worker_p.add_argument("--max-tasks", type=int, help="Stop after N tasks")
     worker_p.add_argument("--idle-exit", type=float, help="Exit after N idle seconds")
+    worker_p.add_argument("--role", default="worker", help="Least-privilege fallback role")
+    worker_p.add_argument(
+        "--allow-privileged-payload-role",
+        action="store_true",
+        help="Allow untrusted tuple payloads to specify privileged roles",
+    )
     worker_p.add_argument("--cap", type=int, help="Spend cap token ceiling")
     worker_p.add_argument("--tenant", help="Tenant identifier")
 
@@ -762,52 +846,103 @@ def main(argv: Optional[List[str]] = None) -> int:
     serve_p.add_argument("--cap", type=int, help="Spend cap token ceiling")
     serve_p.add_argument("--tenant", help="Tenant identifier")
     serve_p.add_argument("--default-role", default="system", help="Fallback ReBAC role")
-    serve_p.add_argument("--strict-auth", action="store_true", help="Require X-Modus-Role header")
+    serve_p.add_argument("--strict-auth", action="store_true", help="Require authenticated identity")
+    serve_p.add_argument("--api-key", help="Gateway bearer / X-Modus-API-Key secret")
+    serve_p.add_argument("--cors-origin", help="Comma-separated allowed CORS origins")
 
     agent_p = subparsers.add_parser(
-        "agent", help="Run a complete 3-stage agentic loop (ToolKernel + Gateway + SQLite WAL)"
+        "agent", help="Run a multi-turn tool-calling agentic loop (ToolKernel + Gateway + WAL)"
     )
     agent_p.add_argument("goal", help="Goal for the agentic loop")
     agent_p.add_argument("--upstream", default="mock", help="Upstream OpenAI-compatible URL or 'mock'")
     agent_p.add_argument("--model", default="modus-auto", help="Model name")
     agent_p.add_argument("--max-tokens", type=int, default=128, help="Generation budget cap")
+    agent_p.add_argument("--max-turns", type=int, default=5, help="Bounded tool-calling turns")
+    agent_p.add_argument("--workflow-id", help="Optional durable workflow checkpoint ID")
     agent_p.add_argument("--role", default="admin", help="Zanzibar ReBAC subject role")
     agent_p.add_argument("--db", help="Path to SQLite WAL kernel DB")
     agent_p.add_argument("--cap", type=int, help="Spend cap token ceiling")
     agent_p.add_argument("--tenant", help="Tenant identifier")
     agent_p.add_argument("--json", action="store_true", help="Output structured JSON")
 
+    mcp_p = subparsers.add_parser(
+        "mcp-serve", help="Run JSON-RPC 2.0 MCP tool firewall (stdio by default, or --http-port)"
+    )
+    mcp_p.add_argument("--role", default="operator", help="Caller ReBAC subject")
+    mcp_p.add_argument("--host", default="127.0.0.1", help="HTTP bind host when --http-port is set")
+    mcp_p.add_argument("--http-port", type=int, help="Optional Streamable HTTP MCP port")
+    mcp_p.add_argument("--api-key", help="Optional API key for HTTP MCP endpoint")
+    mcp_p.add_argument("--db", help="Path to SQLite WAL kernel DB")
+    mcp_p.add_argument("--cap", type=int, help="Spend cap token ceiling")
+    mcp_p.add_argument("--tenant", help="Tenant identifier")
+
+    apr_p = subparsers.add_parser("approvals", help="Inspect and decide dual-custody approvals")
+    apr_sub = apr_p.add_subparsers(dest="approval_action", required=True)
+    apr_list = apr_sub.add_parser("list", help="List approval requests")
+    apr_list.add_argument("--status", help="Filter by status (PENDING, APPROVED, DENIED)")
+    apr_list.add_argument("--json", action="store_true", help="Print JSON output")
+    apr_list.add_argument("--db", help="Path to SQLite WAL kernel DB")
+    apr_list.add_argument("--cap", type=int, help="Spend cap token ceiling")
+    apr_list.add_argument("--tenant", help="Tenant identifier")
+
+    apr_ok = apr_sub.add_parser("approve", help="Approve a pending dual-custody request")
+    apr_ok.add_argument("approval_id", help="Approval request ID")
+    apr_ok.add_argument("--by", required=True, help="Approving reviewer identity")
+    apr_ok.add_argument("--note", help="Decision note")
+    apr_ok.add_argument("--db", help="Path to SQLite WAL kernel DB")
+    apr_ok.add_argument("--cap", type=int, help="Spend cap token ceiling")
+    apr_ok.add_argument("--tenant", help="Tenant identifier")
+
+    apr_deny = apr_sub.add_parser("deny", help="Deny a pending dual-custody request")
+    apr_deny.add_argument("approval_id", help="Approval request ID")
+    apr_deny.add_argument("--by", required=True, help="Denying reviewer identity")
+    apr_deny.add_argument("--note", help="Decision note")
+    apr_deny.add_argument("--db", help="Path to SQLite WAL kernel DB")
+    apr_deny.add_argument("--cap", type=int, help="Spend cap token ceiling")
+    apr_deny.add_argument("--tenant", help="Tenant identifier")
+
     args = parser.parse_args(argv)
 
-    if args.command == "benchmark":
-        return 1 if run_benchmark() else 0
-    if args.command == "demo" or args.command is None:
-        run_demo()
-        return 0
-    if args.command == "audit":
-        return 0 if run_audit() else 1
-    if args.command == "tokens":
-        return run_token_report()
-    if args.command == "info":
-        show_info()
-        return 0
-    if args.command == "status":
-        return run_status(args)
-    if args.command == "run":
-        return run_os_command(args)
-    if args.command == "worker":
-        return run_worker_cmd(args)
-    if args.command == "serve":
-        return run_serve_cmd(args)
-    if args.command == "agent":
-        return run_agent_cmd(args)
-    if args.command == "shield":
-        rt = ModusLight()
-        masked, tmap = rt.shield_prompt(args.text)
-        print(f"{CYAN}Original:{RESET} {args.text}")
-        print(f"{GREEN}Masked:{RESET}   {masked}")
-        print(f"{DIM}Mapping:{RESET}  {tmap}")
-        return 0
+    try:
+        if args.command == "benchmark":
+            return 1 if run_benchmark() else 0
+        if args.command == "demo" or args.command is None:
+            run_demo()
+            return 0
+        if args.command == "audit":
+            return 0 if run_audit() else 1
+        if args.command == "tokens":
+            return run_token_report()
+        if args.command == "info":
+            show_info()
+            return 0
+        if args.command == "status":
+            return run_status(args)
+        if args.command == "run":
+            return run_os_command(args)
+        if args.command == "worker":
+            return run_worker_cmd(args)
+        if args.command == "serve":
+            return run_serve_cmd(args)
+        if args.command == "agent":
+            return run_agent_cmd(args)
+        if args.command == "mcp-serve":
+            return run_mcp_serve_cmd(args)
+        if args.command == "approvals":
+            return run_approvals_cmd(args)
+        if args.command == "shield":
+            rt = ModusLight()
+            masked, tmap = rt.shield_prompt(args.text)
+            print(f"{CYAN}Original:{RESET} {args.text}")
+            print(f"{GREEN}Masked:{RESET}   {masked}")
+            print(f"{DIM}Mapping:{RESET}  {tmap}")
+            return 0
+    except ConfigurationError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        return 2
+    except ModusError as exc:
+        print(f"Modus runtime error ({type(exc).__name__}): {exc}", file=sys.stderr)
+        return 1
     return 0
 
 

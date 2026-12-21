@@ -11,7 +11,7 @@ enforced here. It does not link against BEAM/Erlang.
 
 import time
 import threading
-from typing import Dict, List, Callable, Any
+from typing import Dict, List, Callable, Any, Optional
 from .types import ActorSpec
 from .exceptions import ActorCrashError, CircuitBreakerTrippedError
 
@@ -35,6 +35,8 @@ class OtpSupervisor:
         self._handlers: Dict[str, Callable[..., Any]] = {}
         self._restart_history: Dict[str, List[float]] = {}
         self._status: Dict[str, str] = {}  # RUNNING, RESTARTING, FAILED, TRIPPED
+        self._generations: Dict[str, int] = {}
+        self._cancel_events: Dict[str, threading.Event] = {}
         self._lock = threading.Lock()
 
     def register_actor(self, spec: ActorSpec, handler: Callable[..., Any]):
@@ -44,6 +46,21 @@ class OtpSupervisor:
             self._handlers[spec.name] = handler
             self._restart_history[spec.name] = []
             self._status[spec.name] = "RUNNING"
+            self._generations[spec.name] = self._generations.get(spec.name, 0) + 1
+            self._cancel_events[spec.name] = threading.Event()
+
+    def get_actor_generation(self, actor_name: str) -> int:
+        with self._lock:
+            return self._generations.get(actor_name, 0)
+
+    def cancellation_event(self, actor_name: str) -> Optional[threading.Event]:
+        with self._lock:
+            return self._cancel_events.get(actor_name)
+
+    def is_cancelled(self, actor_name: str) -> bool:
+        with self._lock:
+            ev = self._cancel_events.get(actor_name)
+            return bool(ev is not None and ev.is_set())
 
     def _limit_for(self, actor_name: str) -> int:
         spec = self._specs.get(actor_name)
@@ -71,20 +88,30 @@ class OtpSupervisor:
                     f"{self._limit_for(actor_name)} restarts in {self._window_for(actor_name)}s. "
                     f"Execution halted."
                 )
-        handler = self._handlers[actor_name]
-
         while True:
+            with self._lock:
+                if self._status.get(actor_name) == "TRIPPED":
+                    raise CircuitBreakerTrippedError(
+                        f"Supervisor Circuit Breaker Tripped: Actor '{actor_name}' exceeded "
+                        f"{self._limit_for(actor_name)} restarts in {self._window_for(actor_name)}s. "
+                        f"Execution halted."
+                    )
+                handler = self._handlers[actor_name]
+                dispatch_gen = self._generations.get(actor_name, 0)
             try:
                 result = handler(*args, **kwargs)
             except Exception as exc:
                 # Raises when the actor must be taken out of service.
-                self._handle_actor_crash(actor_name, exc)
+                self._handle_actor_crash(actor_name, exc, dispatch_gen=dispatch_gen)
                 continue
             with self._lock:
-                self._status[actor_name] = "RUNNING"
+                if self._status.get(actor_name) != "TRIPPED":
+                    self._status[actor_name] = "RUNNING"
             return result
 
-    def _handle_actor_crash(self, actor_name: str, exc: Exception) -> None:
+    def _handle_actor_crash(
+        self, actor_name: str, exc: Exception, *, dispatch_gen: Optional[int] = None
+    ) -> None:
         """
         Isolates a crash and applies the restart policy.
 
@@ -94,6 +121,16 @@ class OtpSupervisor:
         """
         now = time.time()
         with self._lock:
+            if self._status.get(actor_name) == "TRIPPED":
+                raise CircuitBreakerTrippedError(
+                    f"Supervisor Circuit Breaker Tripped: Actor '{actor_name}' is already tripped. "
+                    f"Root panic: {exc}"
+                ) from exc
+            if dispatch_gen is not None and dispatch_gen != self._generations.get(actor_name):
+                raise ActorCrashError(
+                    f"Actor '{actor_name}' superseded by newer generation during flight: {exc}"
+                ) from exc
+
             spec = self._specs[actor_name]
             limit = self._limit_for(actor_name)
             window = self._window_for(actor_name)
@@ -112,6 +149,9 @@ class OtpSupervisor:
             if len(history) >= limit:
                 self._restart_history[actor_name] = history
                 self._status[actor_name] = "TRIPPED"
+                ev = self._cancel_events.get(actor_name)
+                if ev is not None:
+                    ev.set()
                 raise CircuitBreakerTrippedError(
                     f"Supervisor Circuit Breaker Tripped: Actor '{actor_name}' crashed "
                     f"{len(history)} times in {window}s (Max: {limit}). "
@@ -121,6 +161,11 @@ class OtpSupervisor:
             history.append(now)
             self._restart_history[actor_name] = history
             self._status[actor_name] = "RESTARTING"
+            self._generations[actor_name] = self._generations.get(actor_name, 0) + 1
+            old_ev = self._cancel_events.get(actor_name)
+            if old_ev is not None:
+                old_ev.set()
+            self._cancel_events[actor_name] = threading.Event()
 
             if self.strategy == "rest_for_one":
                 self._restart_dependents(actor_name)
@@ -147,16 +192,23 @@ class OtpSupervisor:
                 return False
             self._status[actor_name] = "RUNNING"
             self._restart_history[actor_name] = []
+            self._generations[actor_name] = self._generations.get(actor_name, 0) + 1
+            self._cancel_events[actor_name] = threading.Event()
             return True
 
     def _restart_dependents(self, actor_name: str):
-        """REST_FOR_ONE: also restart actors that depend on the crashed actor."""
+        """REST_FOR_ONE: restart and signal cancellation to actors depending on actor_name."""
         for name, spec in self._specs.items():
             if name == actor_name:
                 continue
             if actor_name in spec.depends_on:
                 self._restart_history[name] = []
                 self._status[name] = "RESTARTING"
+                self._generations[name] = self._generations.get(name, 0) + 1
+                ev = self._cancel_events.get(name)
+                if ev is not None:
+                    ev.set()
+                self._cancel_events[name] = threading.Event()
 
     def get_status(self) -> Dict[str, Any]:
         """Returns the health status of all supervised actors."""

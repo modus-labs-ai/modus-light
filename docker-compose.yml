@@ -2,10 +2,11 @@ services:
   modus-os:
     build: .
     ports:
-      - "8787:8787"
+      - "127.0.0.1:8787:8787"
     environment:
       MODUS_DB_PATH: /data/kernel.db
       MODUS_SPEND_CAP_TOKENS: "50000"
+      MODUS_GATEWAY_API_KEY: "${MODUS_GATEWAY_API_KEY:?Set MODUS_GATEWAY_API_KEY before starting}"
       # Set MODUS_UPSTREAM_API_KEY in .env when forwarding to a cloud provider
     volumes:
       - modus_data:/data
@@ -19,6 +20,12 @@ services:
       - /data/kernel.db
       - --upstream
       - mock
+      - --strict-auth
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
     restart: unless-stopped
 
 volumes:

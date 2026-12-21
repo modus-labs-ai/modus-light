@@ -10,22 +10,32 @@ from __future__ import annotations
 import ast
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, List, Optional, Tuple
 
 from .exceptions import AuthorizationDeniedError, DualCustodyRequiredError
 from .rebac import ZanzibarReBAC
 from .types import AttenuationLevel, CapabilityLease, ToolResult, VettingVerdict
 
 LETHAL_PATTERNS = [
-    re.compile(r"\brm\s+-(?:r[fF]|f[rR])\s+(?:/|~|\$HOME|\*|\.\.)(?:\s|$|/)", re.IGNORECASE),
+    re.compile(
+        r"\brm\s+(?:-[rRfF]+|--recursive|--force)(?:\s+(?:-[rRfF]+|--recursive|--force))*\s+"
+        r"(?:/|~|\$HOME|\*|\.\.)(?:\s|$|/)",
+        re.IGNORECASE,
+    ),
     re.compile(r">\s*/dev/(?:sd[a-z]|nvme[0-9]n[0-9]|mem|kmem)\b", re.IGNORECASE),
     re.compile(r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:", re.IGNORECASE),
     re.compile(r"\b(?:mkfs|dd\s+if=.*of=/dev/|shutdown|reboot|poweroff)\b", re.IGNORECASE),
     re.compile(r"\bchmod\s+-R\s+777\s+/(?:\s|$)", re.IGNORECASE),
+    re.compile(
+        r"(?:base64\s+(?:-d|--decode)|curl\s+.*|wget\s+.*)\|\s*(?:/bin/)?(?:ba|da|z)?sh\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\bpython(?:\d+(?:\.\d+)*)?\s+-c\s+.*(?:shutil\.rmtree|os\.system|subprocess\.)", re.IGNORECASE),
 ]
 
 GUARDED_PATTERNS = [
@@ -35,6 +45,8 @@ GUARDED_PATTERNS = [
     re.compile(r"\bsystemctl\s+(?:stop|disable|mask|restart)\b", re.IGNORECASE),
     re.compile(r"\brm\s+-[rRfF]+\b", re.IGNORECASE),
 ]
+
+_SAFE_ENV_ALLOWLIST = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ")
 
 SENSITIVE_SYSTEM_ROOTS = (
     Path("/etc"),
@@ -53,26 +65,74 @@ class PolicyGuardian:
         self.allowed_paths = [Path(p).expanduser().resolve() for p in roots]
 
     def vet_command(self, cmd: str) -> Tuple[VettingVerdict, str]:
-        """Evaluates shell command safety using deterministic FastPath rules."""
+        """Evaluates shell command safety including backslash-dequoted obfuscations."""
         cleaned = (cmd or "").strip()
         if not cleaned:
             return VettingVerdict.DENY, "PolicyGuardian: empty command refused."
 
-        for pattern in LETHAL_PATTERNS:
-            if pattern.search(cleaned):
-                return (
-                    VettingVerdict.DENY,
-                    f"PolicyGuardian: lethal command pattern blocked ({pattern.pattern}).",
-                )
+        # Strip single-character shell backslash obfuscations (e.g. `r\m -rf /`).
+        candidates = [cleaned]
+        de_escaped = re.sub(r"\\([A-Za-z0-9_/-])", r"\1", cleaned)
+        if de_escaped != cleaned:
+            candidates.append(de_escaped)
+        try:
+            tokens = shlex.split(de_escaped)
+            if tokens:
+                candidates.append(" ".join(tokens))
+        except ValueError as exc:
+            return (
+                VettingVerdict.DENY,
+                f"PolicyGuardian: malformed shell quoting refused ({exc}).",
+            )
 
-        for pattern in GUARDED_PATTERNS:
-            if pattern.search(cleaned):
-                return (
-                    VettingVerdict.CONFIRM_WITH_USER,
-                    f"PolicyGuardian: guarded operation requires explicit confirmation ({cleaned}).",
-                )
+        for cand in candidates:
+            for pattern in LETHAL_PATTERNS:
+                if pattern.search(cand):
+                    return (
+                        VettingVerdict.DENY,
+                        f"PolicyGuardian: lethal command pattern blocked ({pattern.pattern}).",
+                    )
+
+        for cand in candidates:
+            for pattern in GUARDED_PATTERNS:
+                if pattern.search(cand):
+                    return (
+                        VettingVerdict.CONFIRM_WITH_USER,
+                        f"PolicyGuardian: guarded operation requires explicit confirmation ({cleaned}).",
+                    )
 
         return VettingVerdict.ALLOW, "Command approved by PolicyGuardian FastPath."
+
+    @staticmethod
+    def verify_python_ast(
+        source: str, *, reject_placeholders: bool = False
+    ) -> Tuple[bool, Optional[str]]:
+        """Parses Python source and optionally detects placeholder/slop patterns."""
+        try:
+            tree = ast.parse(source)
+        except SyntaxError as exc:
+            return False, f"Python AST verification failed: {exc}"
+
+        if reject_placeholders:
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ExceptHandler) and node.type is None:
+                    return False, "AST gate rejected bare 'except:' handler"
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    body = node.body
+                    if len(body) == 1 and isinstance(body[0], ast.Pass):
+                        return False, f"AST gate rejected empty stub function '{node.name}'"
+                    if len(body) == 1 and isinstance(body[0], ast.Raise):
+                        exc_node = body[0].exc
+                        if (
+                            isinstance(exc_node, ast.Call)
+                            and isinstance(exc_node.func, ast.Name)
+                            and exc_node.func.id == "NotImplementedError"
+                        ):
+                            return (
+                                False,
+                                f"AST gate rejected NotImplementedError stub '{node.name}'",
+                            )
+        return True, None
 
     def vet_file_access(
         self, target_path: str | Path, is_write: bool = False
@@ -119,11 +179,13 @@ class ToolKernel:
         guardian: Optional[PolicyGuardian] = None,
         workdir: Optional[str | Path] = None,
         timeout_seconds: float = 30.0,
+        strict_sandbox: bool = False,
     ):
         self.rebac = rebac
         self.workdir = Path(workdir or os.getcwd()).expanduser().resolve()
         self.guardian = guardian or PolicyGuardian(allowed_paths=[self.workdir])
         self.timeout_seconds = timeout_seconds
+        self.strict_sandbox = strict_sandbox
 
     _bwrap_probe_cache: Optional[bool] = None
 
@@ -141,13 +203,26 @@ class ToolKernel:
             return False
         try:
             probe = subprocess.run(
-                ["bwrap", "--unshare-net", "--ro-bind", "/", "/", "/bin/true"],
+                [
+                    "bwrap",
+                    "--clearenv",
+                    "--unshare-net",
+                    "--unshare-pid",
+                    "--unshare-ipc",
+                    "--unshare-uts",
+                    "--die-with-parent",
+                    "--new-session",
+                    "--ro-bind",
+                    "/",
+                    "/",
+                    "/bin/true",
+                ],
                 capture_output=True,
                 timeout=3.0,
                 shell=False,
             )
             cls._bwrap_probe_cache = probe.returncode == 0
-        except OSError:
+        except (OSError, subprocess.TimeoutExpired):
             cls._bwrap_probe_cache = False
         return cls._bwrap_probe_cache
 
@@ -157,11 +232,16 @@ class ToolKernel:
         sector: str,
         required_level: AttenuationLevel,
         lease: Optional[CapabilityLease],
+        relation: str = "can_execute",
     ) -> None:
         if lease is not None:
             if lease.subject.strip().lower() != subject.strip().lower():
                 raise AuthorizationDeniedError(
                     f"Capability lease belongs to '{lease.subject}', not '{subject}'."
+                )
+            if lease.relation.strip().lower() != relation.strip().lower():
+                raise AuthorizationDeniedError(
+                    f"Capability lease relation '{lease.relation}' does not match '{relation}'."
                 )
             if lease.object_resource.strip().lower() not in (
                 sector.strip().lower(),
@@ -200,6 +280,7 @@ class ToolKernel:
         lease: Optional[CapabilityLease] = None,
         allow_guarded: bool = False,
         sandbox: str = "auto",
+        strict_sandbox: Optional[bool] = None,
     ) -> ToolResult:
         """Executes a shell command after ReBAC, PolicyGuardian, and sandbox checks."""
         t0 = time.perf_counter()
@@ -211,26 +292,47 @@ class ToolKernel:
         if verdict == VettingVerdict.CONFIRM_WITH_USER and not allow_guarded:
             raise DualCustodyRequiredError(reason)
 
+        require_bwrap = self.strict_sandbox if strict_sandbox is None else strict_sandbox
         use_bwrap = sandbox == "bwrap" or (sandbox == "auto" and self.bwrap_usable())
-        if sandbox == "bwrap" and not self.bwrap_usable():
-            raise RuntimeError("Bubblewrap ('bwrap') requested but unusable in this kernel/namespace.")
+        if (sandbox == "bwrap" or require_bwrap) and not self.bwrap_usable():
+            raise RuntimeError(
+                "Bubblewrap ('bwrap') isolation is required but unusable in this kernel/namespace."
+            )
+
+        clean_env = {k: os.environ[k] for k in _SAFE_ENV_ALLOWLIST if k in os.environ}
+        if "PATH" not in clean_env:
+            clean_env["PATH"] = "/usr/local/bin:/usr/bin:/bin"
 
         if use_bwrap:
+            # Mount `--tmpfs /tmp` BEFORE `--bind workdir` so test tempdirs under `/tmp` remain reachable.
+            path_env = clean_env["PATH"]
             cmd_argv = [
                 "bwrap",
+                "--clearenv",
                 "--unshare-net",
+                "--unshare-pid",
+                "--unshare-ipc",
+                "--unshare-uts",
+                "--die-with-parent",
+                "--new-session",
+                "--setenv",
+                "PATH",
+                path_env,
+                "--setenv",
+                "HOME",
+                str(self.workdir),
                 "--ro-bind",
                 "/",
                 "/",
-                "--bind",
-                str(self.workdir),
-                str(self.workdir),
                 "--tmpfs",
                 "/tmp",
                 "--proc",
                 "/proc",
                 "--dev",
                 "/dev",
+                "--bind",
+                str(self.workdir),
+                str(self.workdir),
                 "--chdir",
                 str(self.workdir),
                 "/bin/sh",
@@ -246,6 +348,7 @@ class ToolKernel:
             proc = subprocess.run(
                 cmd_argv,
                 cwd=str(self.workdir),
+                env=clean_env,
                 capture_output=True,
                 text=True,
                 timeout=self.timeout_seconds,
@@ -284,10 +387,11 @@ class ToolKernel:
         self._authorize_tool(
             subject, sector, AttenuationLevel.L1_READ_ONLY, lease
         )
-        verdict, reason = self.guardian.vet_file_access(path, is_write=False)
+        raw_path = Path(path)
+        resolved = (raw_path if raw_path.is_absolute() else (self.workdir / raw_path)).expanduser().resolve()
+        verdict, reason = self.guardian.vet_file_access(resolved, is_write=False)
         if verdict != VettingVerdict.ALLOW:
             raise AuthorizationDeniedError(reason)
-        resolved = Path(path).expanduser().resolve()
         content = resolved.read_text(encoding="utf-8", errors="replace")
         return ToolResult(
             tool_name="read_file",
@@ -306,30 +410,33 @@ class ToolKernel:
         sector: str = "filesystem",
         lease: Optional[CapabilityLease] = None,
         verify_python_ast: bool = False,
+        reject_placeholders: bool = False,
     ) -> ToolResult:
-        """Writes a file inside the workspace jail with optional Python AST gate."""
+        """Writes a file inside the workspace jail with optional Python AST & anti-slop gate."""
         t0 = time.perf_counter()
         self._authorize_tool(
             subject, sector, AttenuationLevel.L2_STANDARD_OPERATOR, lease
         )
-        verdict, reason = self.guardian.vet_file_access(path, is_write=True)
+        raw_path = Path(path)
+        resolved = (raw_path if raw_path.is_absolute() else (self.workdir / raw_path)).expanduser().resolve()
+        verdict, reason = self.guardian.vet_file_access(resolved, is_write=True)
         if verdict != VettingVerdict.ALLOW:
             raise AuthorizationDeniedError(reason)
 
         if verify_python_ast or str(path).endswith(".py"):
-            try:
-                ast.parse(content)
-            except SyntaxError as exc:
+            ok, ast_err = self.guardian.verify_python_ast(
+                content, reject_placeholders=reject_placeholders
+            )
+            if not ok:
                 return ToolResult(
                     tool_name="write_file",
                     allowed=False,
                     sandbox_mode="ast_gate",
-                    error=f"Python AST verification failed: {exc}",
+                    error=ast_err,
                     exit_code=1,
                     duration_seconds=round(time.perf_counter() - t0, 4),
                 )
 
-        resolved = Path(path).expanduser().resolve()
         resolved.parent.mkdir(parents=True, exist_ok=True)
         resolved.write_text(content, encoding="utf-8")
         return ToolResult(

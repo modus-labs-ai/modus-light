@@ -308,7 +308,10 @@ class TestModusGatewayE2E(unittest.TestCase):
             with opener.open(req, timeout=5) as resp:
                 return resp.status, resp.read().decode("utf-8")
         except urllib.error.HTTPError as exc:
-            return exc.code, exc.read().decode("utf-8")
+            try:
+                return exc.code, exc.read().decode("utf-8")
+            finally:
+                exc.close()
 
     def test_gateway_mock_shield_finops_rebac_and_dashboard(self):
         rt = ModusLight(tenant_id="gw_test", spend_cap_tokens=300)
@@ -422,7 +425,10 @@ class TestModusGatewayE2E(unittest.TestCase):
             self.assertEqual(outcome["persistence"], "SQLITE_WAL")
             self.assertGreater(outcome["finops"]["consumed_tokens"], 0)
             self.assertEqual(outcome["finops"]["overdraft_amount"], 0.0)
-            self.assertEqual(outcome["results"]["inspect"]["result"]["sandbox"], "process_jail")
+            self.assertIn(
+                outcome["results"]["inspect"]["result"]["sandbox"],
+                ("bwrap", "process_jail"),
+            )
 
 
 if __name__ == "__main__":

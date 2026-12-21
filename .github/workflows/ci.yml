@@ -57,7 +57,7 @@ jobs:
 
       - name: Example scripts
         run: |
-          for f in examples/*.py; do
+          for f in examples/*.py examples/integrations/*.py; do
             echo "--- $f"
             python "$f"
           done
@@ -66,7 +66,7 @@ jobs:
       # vanish entirely under -O, skipping the call while the success line still prints.
       - name: Example scripts under python -O (asserts stripped)
         run: |
-          for f in examples/*.py; do
+          for f in examples/*.py examples/integrations/*.py; do
             echo "--- -O $f"
             python -O "$f"
           done

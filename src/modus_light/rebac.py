@@ -15,7 +15,7 @@ import secrets
 import threading
 import time
 import uuid
-from typing import TYPE_CHECKING, Set, Tuple, Dict, Optional
+from typing import TYPE_CHECKING, Set, Tuple, Dict, List, Optional
 from .types import AttenuationLevel, CapabilityLease
 from .exceptions import AuthorizationDeniedError
 
@@ -46,38 +46,136 @@ class ZanzibarReBAC:
         store: Optional["KernelStore"] = None,
     ):
         self._store = store
-        # Ephemeral or persisted 256-bit secret key for capability lease HMAC generation
-        if secret_key is not None:
-            self._secret_key = secret_key
-        elif self._store is not None:
-            self._secret_key = self._store.get_or_create_secret(
-                "rebac_hmac_key", secrets.token_bytes(32)
-            )
-        else:
-            self._secret_key = secrets.token_bytes(32)
-        # Guards the tuple store so concurrent writers cannot corrupt a read
         self._lock = threading.RLock()
-        # Set of active (subject, relation, object) tuples
-        self._tuples: Set[Tuple[str, str, str]] = set()
-        # Attenuation ceiling carried by each individual grant, keyed on the tuple
-        # it was granted on. Per-grant rather than a per-subject scalar, because a
-        # scalar conflates two different authorities: an L4 grant on a harmless
-        # sandbox would raise the subject's level on every other resource it
-        # related to, and revoking that grant could not lower it again. Keying on
-        # the grant makes revocation lower authority by construction.
-        self._grants: Dict[Tuple[str, str, str], AttenuationLevel] = {}
-        # Lease ids already redeemed through consume_lease(), with the expiry that
-        # lets them be forgotten. This is what makes single-use leases replay-proof
-        # rather than merely forgery-proof: a signature check alone accepts a
-        # captured lease as many times as an attacker cares to present it.
-        self._consumed_leases: Dict[str, float] = {}
         if self._store is not None:
-            for s, r, o, lvl in self._store.load_rebac_grants():
+            stored_ring, active_kid = self._store.load_rebac_keyring()
+            if secret_key is None and stored_ring and active_kid in stored_ring:
+                self._keyring = dict(stored_ring)
+                self._current_kid = active_kid
+                self._secret_key = self._keyring[active_kid]
+            else:
+                if secret_key is not None:
+                    self._secret_key = secret_key
+                else:
+                    self._secret_key = self._store.get_or_create_secret(
+                        "rebac_hmac_key", secrets.token_bytes(32)
+                    )
+                self._current_kid = hashlib.sha256(self._secret_key).hexdigest()[:8]
+                self._keyring = dict(stored_ring)
+                self._keyring[self._current_kid] = self._secret_key
+                if not stored_ring:
+                    self._store.save_rebac_keyring(
+                        {k: v.hex() for k, v in self._keyring.items()}, self._current_kid
+                    )
+        else:
+            self._secret_key = secret_key if secret_key is not None else secrets.token_bytes(32)
+            self._current_kid = hashlib.sha256(self._secret_key).hexdigest()[:8]
+            self._keyring = {self._current_kid: self._secret_key}
+
+        self._tuples: Set[Tuple[str, str, str]] = set()
+        self._grants: Dict[Tuple[str, str, str], AttenuationLevel] = {}
+        self._consumed_leases: Dict[str, float] = {}
+        self._known_version: int = -1
+
+        existing_grants: List[Tuple[str, str, str, str]] = []
+        already_seeded = False
+        if self._store is not None:
+            existing_grants, self._known_version = self._store.load_rebac_grants()
+            for s, r, o, lvl in existing_grants:
                 key = (s, r, o)
                 self._tuples.add(key)
                 self._grants[key] = AttenuationLevel(lvl)
-        if seed_defaults:
+            already_seeded = self._store.is_rebac_defaults_seeded()
+
+        if seed_defaults and (
+            self._store is None or (not already_seeded and not existing_grants)
+        ):
             self._seed_default_policies()
+            if self._store is not None:
+                self._store.mark_rebac_defaults_seeded()
+                self._known_version = self._store.get_rebac_version()
+
+    def _sync_from_store_if_stale(self) -> None:
+        if self._store is None:
+            return
+        with self._lock:
+            ver = self._store.get_rebac_version()
+            if ver == self._known_version:
+                return
+            grants, new_ver = self._store.load_rebac_grants()
+            stored_ring, active_kid = self._store.load_rebac_keyring()
+            self._tuples.clear()
+            self._grants.clear()
+            for s, r, o, lvl in grants:
+                key = (s, r, o)
+                self._tuples.add(key)
+                self._grants[key] = AttenuationLevel(lvl)
+            if stored_ring:
+                self._keyring.update(stored_ring)
+                if active_kid and active_kid in self._keyring:
+                    self._current_kid = active_kid
+                    self._secret_key = self._keyring[active_kid]
+            self._known_version = new_ver
+
+    def rotate_key(self, new_key: Optional[bytes] = None) -> str:
+        """Rotates and persists the active lease/identity signing key across processes."""
+        next_key = new_key if new_key is not None else secrets.token_bytes(32)
+        next_kid = hashlib.sha256(next_key).hexdigest()[:8]
+        with self._lock:
+            self._secret_key = next_key
+            self._current_kid = next_kid
+            self._keyring[next_kid] = next_key
+            if self._store is not None:
+                self._store.set_meta("rebac_hmac_key", next_key)
+                self._known_version = self._store.save_rebac_keyring(
+                    {k: v.hex() for k, v in self._keyring.items()}, next_kid
+                )
+        return next_kid
+
+    def sign_identity(self, role: str, expires_at: float) -> str:
+        """Issues an HMAC-SHA256 `kid:role:expires_at:sig` identity token."""
+        with self._lock:
+            kid = self._current_kid
+            key = self._secret_key
+        msg = f"{kid}:{role}:{expires_at:.3f}".encode("utf-8")
+        sig = hmac.new(key, msg, hashlib.sha256).hexdigest()
+        return f"{kid}:{role}:{expires_at:.3f}:{sig}"
+
+    def verify_identity(self, raw_header: str) -> Optional[str]:
+        """Verifies signed `X-Modus-Identity` across rotated keyring entries."""
+        self._sync_from_store_if_stale()
+        parts = raw_header.strip().split(":")
+        if len(parts) == 4:
+            kid, role, exp_str, sig = parts
+            check_legacy = False
+        elif len(parts) == 3:
+            kid, role, exp_str, sig = "", parts[0], parts[1], parts[2]
+            check_legacy = True
+        else:
+            return None
+        try:
+            exp = float(exp_str)
+        except ValueError:
+            return None
+        if time.time() >= exp or not role:
+            return None
+        with self._lock:
+            keyring = dict(self._keyring)
+        if not check_legacy:
+            key = keyring.get(kid)
+            if key is None:
+                return None
+            expected = hmac.new(
+                key, f"{kid}:{role}:{exp_str}".encode("utf-8"), hashlib.sha256
+            ).hexdigest()
+            return role if hmac.compare_digest(expected, sig) else None
+        for key in keyring.values():
+            expected = hmac.new(
+                key, f"{role}:{exp_str}".encode("utf-8"), hashlib.sha256
+            ).hexdigest()
+            if hmac.compare_digest(expected, sig):
+                return role
+        return None
 
     def _seed_default_policies(self):
         """
@@ -128,13 +226,14 @@ class ZanzibarReBAC:
         clean_rel = relation.strip().lower()
         clean_obj = object_resource.strip().lower()
         key = (clean_subj, clean_rel, clean_obj)
+        self._sync_from_store_if_stale()
         with self._lock:
             self._tuples.add(key)
             current = self._grants.get(key, AttenuationLevel.L0_UNAUTHENTICATED)
             if self.ATTENUATION_RANK[max_level] > self.ATTENUATION_RANK[current]:
                 self._grants[key] = max_level
                 if self._store is not None:
-                    self._store.upsert_rebac_grant(
+                    self._known_version = self._store.upsert_rebac_grant(
                         clean_subj, clean_rel, clean_obj, max_level.value
                     )
 
@@ -150,11 +249,14 @@ class ZanzibarReBAC:
         clean_rel = relation.strip().lower()
         clean_obj = object_resource.strip().lower()
         key = (clean_subj, clean_rel, clean_obj)
+        self._sync_from_store_if_stale()
         with self._lock:
             self._tuples.discard(key)
             self._grants.pop(key, None)
             if self._store is not None:
-                self._store.delete_rebac_grant(clean_subj, clean_rel, clean_obj)
+                self._known_version = self._store.delete_rebac_grant(
+                    clean_subj, clean_rel, clean_obj
+                )
 
     def ceiling_for(self, subject: str) -> AttenuationLevel:
         """
@@ -166,6 +268,7 @@ class ZanzibarReBAC:
         to a specific resource.
         """
         clean_subj = subject.strip().lower()
+        self._sync_from_store_if_stale()
         with self._lock:
             levels = [
                 level for (s, _r, _o), level in self._grants.items() if s == clean_subj
@@ -193,6 +296,7 @@ class ZanzibarReBAC:
         # Snapshot the store under the lock: a concurrent add_relation must never
         # mutate the mapping we are walking ("dictionary changed size during
         # iteration"), and a decision must be made against one consistent policy.
+        self._sync_from_store_if_stale()
         with self._lock:
             grants = dict(self._grants)
 
@@ -310,6 +414,7 @@ class ZanzibarReBAC:
             granted_at=now,
             expires_at=expires,
             signature=signature,
+            metadata={"kid": self._current_kid},
         )
 
     def _sign_lease(
@@ -320,44 +425,46 @@ class ZanzibarReBAC:
         object_resource: str,
         level_value: str,
         expires: float,
+        key: Optional[bytes] = None,
     ) -> str:
         """
-        Signs the lease fields with an unambiguous encoding.
-
-        The fields may themselves contain colons, so joining them with ':' is
-        ambiguous: a lease for the object `"public:admin_panel"` and one for the
-        relation `"can_execute:public"` on object `"admin_panel"` would produce
-        byte-identical signing input, letting one signature verify two different
-        grants. Length-prefixing each field makes the encoding injective — no two
-        distinct field tuples can produce the same bytes.
+        Signs the lease fields with an unambiguous length-prefixed encoding.
         """
         parts = (lease_id, subject, relation, object_resource, level_value, repr(expires))
         payload = b"".join(
             len(p.encode("utf-8")).to_bytes(4, "big") + p.encode("utf-8") for p in parts
         )
-        return hmac.new(self._secret_key, payload, hashlib.sha256).hexdigest()
+        signing_key = key if key is not None else self._secret_key
+        return hmac.new(signing_key, payload, hashlib.sha256).hexdigest()
 
     def verify_lease(self, lease: CapabilityLease) -> bool:
-        """
-        Verifies the cryptographic integrity and expiration of a capability lease.
-
-        Scope: this proves the lease was issued by this engine and has not been
-        tampered with or expired. A lease is a bearer token — it is not single-use
-        and there is no revocation before expiry, so a leaked lease remains
-        usable for the remainder of its TTL. Keep `duration_seconds` short.
-        """
+        """Verifies signature integrity (across active/rotated keys) and expiry."""
         if not lease.is_valid:
             return False
 
-        expected_sig = self._sign_lease(
-            lease.lease_id,
-            lease.subject,
-            lease.relation,
-            lease.object_resource,
-            lease.attenuation_level.value,
-            lease.expires_at,
+        self._sync_from_store_if_stale()
+        with self._lock:
+            keyring = dict(self._keyring)
+
+        kid = lease.metadata.get("kid") if isinstance(lease.metadata, dict) else None
+        candidate_keys = (
+            [keyring[kid]]
+            if isinstance(kid, str) and kid in keyring
+            else list(keyring.values())
         )
-        return hmac.compare_digest(expected_sig, lease.signature)
+        for key in candidate_keys:
+            expected_sig = self._sign_lease(
+                lease.lease_id,
+                lease.subject,
+                lease.relation,
+                lease.object_resource,
+                lease.attenuation_level.value,
+                lease.expires_at,
+                key=key,
+            )
+            if hmac.compare_digest(expected_sig, lease.signature):
+                return True
+        return False
 
     def _prune_consumed_leases(self, now: float) -> None:
         """Forgets redeemed lease ids once they expire. Caller must hold the lock.

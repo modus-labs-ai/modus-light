@@ -15,7 +15,7 @@
 
 **Modus Light** is a high-performance, zero-token sovereign autonomous agent runtime engineered to replace fragile, chatty conversational script chains with deterministic, self-healing enterprise runtime infrastructure.
 
-[System Architecture](docs/ARCHITECTURE.md) • [Problems Solved](docs/PROBLEMS_AND_SOLUTIONS.md) • [Competitive Analysis](docs/COMPETITIVE_ANALYSIS.md) • [Security Policy](SECURITY.md) • [Code of Conduct](CODE_OF_CONDUCT.md) • [Enterprise vs Community](docs/LIGHT_VS_ENTERPRISE.md) • [Quickstart](#-quickstart) • [Customer Test Drive](#-interactive-customer-test-drive) • [Architect Portfolio](#engineering-portfolio--custom-development)
+[System Architecture](docs/ARCHITECTURE.md) • [Gateway Spec](docs/GATEWAY_API_SPEC.md) • [ReBAC & Auth](docs/REBAC_POLICY_AND_AUTH_GUIDE.md) • [MCP & Integrations](docs/MCP_AND_FRAMEWORK_INTEGRATION.md) • [Operator Runbook](docs/OPERATOR_RUNBOOK.md) • [Security Hardening](docs/SECURITY_HARDENING.md) • [Architecture Boundary](docs/MIGRATION_FROM_MODUS_ZEN.md) • [Problems Solved](docs/PROBLEMS_AND_SOLUTIONS.md) • [Competitive Analysis](docs/COMPETITIVE_ANALYSIS.md) • [Security Policy](SECURITY.md) • [Code of Conduct](CODE_OF_CONDUCT.md) • [Enterprise vs Community](docs/LIGHT_VS_ENTERPRISE.md) • [Quickstart](#-quickstart) • [Customer Test Drive](#-interactive-customer-test-drive) • [Architect Portfolio](#engineering-portfolio--custom-development)
 
 </div>
 
@@ -45,7 +45,7 @@ runtime and a slide deck.
 | **Supervision** | OTP *pattern* implemented in Python — restart policies, restart-intensity windows, circuit breaking. It does not link BEAM/Erlang. | Production OTP mesh engine |
 | **LLM & Tool Dispatch** | **Drop-in OpenAI-compatible HTTP gateway** (`modus-light serve` via `modus_os`) + **PolicyGuardian / ToolKernel** (`bwrap` / process jail). The `modus_light` kernel package itself remains 100% network-free. | Multi-node GPU inference mesh + 22-sector WASI RAM-disk |
 | **Policy administration** | Code-level `add_relation()` calls + persisted SQLite ReBAC grants & single-use leases + live local Control Plane dashboard (`/`). | Distributed ReBAC + FTS5 |
-| **Verification** | 146 unit tests, 20 executable audit checks, 10 executable capability vectors. Verified across Python 3.10–3.13 (`make verify` + `python -O`, see [CI status](#ci-status)). | 68-vector red-team suite and SOC 2 / HIPAA / FIPS posture are Enterprise scope, not part of this repository |
+| **Verification** | 154 unit tests, 20 executable audit checks, 10 executable capability vectors. Verified across Python 3.10–3.13 (`make verify` + `python -O`, see [CI status](#ci-status)). | 68-vector red-team suite and SOC 2 / HIPAA / FIPS posture are Enterprise scope, not part of this repository |
 
 **What you can do with it today:** run the five core engines (`TokenShield`,
 `FinOpsGateway`, `ZanzibarReBAC`, `TupleSpace`, `OtpSupervisor`) together with
@@ -555,10 +555,10 @@ is run locally in clean containers and reproduced directly via:
 
 | Interpreter | Result |
 |---|---|
-| Python 3.10 | 146 tests OK · all CLI commands OK · all 6 examples OK, normally and under `-O` |
-| Python 3.11 | 146 tests OK · all CLI commands OK · all 6 examples OK, normally and under `-O` |
-| Python 3.12 | 146 tests OK · all CLI commands OK · all 6 examples OK, normally and under `-O` |
-| Python 3.13 | 146 tests OK · all CLI commands OK · all 6 examples OK, normally and under `-O` |
+| Python 3.10 | 154 tests OK · all CLI commands OK · all examples OK, normally and under `-O` |
+| Python 3.11 | 154 tests OK · all CLI commands OK · all examples OK, normally and under `-O` |
+| Python 3.12 | 154 tests OK · all CLI commands OK · all examples OK, normally and under `-O` |
+| Python 3.13 | 154 tests OK · all CLI commands OK · all examples OK, normally and under `-O` |
 
 Reproduce any row in one command, substituting the version you care about:
 
